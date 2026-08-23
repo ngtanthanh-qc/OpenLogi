@@ -289,7 +289,8 @@ impl Runtime {
                     // merge already reported a change.
                     let changed = merged
                         | state.set_agent_link(state::AgentLink::Ready(snapshot.status.clone()))
-                        | state.set_camera_active(snapshot.camera_active);
+                        | state.set_camera_active(snapshot.camera_active)
+                        | state.set_foreground(snapshot.foreground.clone());
                     let settings = state.app_settings();
                     (
                         changed,
