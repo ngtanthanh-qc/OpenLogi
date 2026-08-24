@@ -266,7 +266,7 @@ fn light_emblem(enabled: bool, pal: Palette) -> impl IntoElement {
     let halo = if enabled {
         hsla(0.105, 0.9, 0.66, 0.22)
     } else {
-        pal.surface_hover
+        pal.muted
     };
     let icon_color: Hsla = if enabled {
         hsla(0.105, 0.9, 0.66, 1.)
@@ -315,16 +315,8 @@ fn camera_automation(current: LightSettings, pal: Palette) -> impl IntoElement {
         .gap_3()
         .rounded(pal.control_radius)
         .border_1()
-        .border_color(if current.auto_camera {
-            hsla(0.105, 0.9, 0.66, 0.4)
-        } else {
-            pal.border
-        })
-        .bg(if current.auto_camera {
-            hsla(0.105, 0.9, 0.66, 0.08)
-        } else {
-            pal.surface_hover
-        })
+        .border_color(pal.border)
+        .bg(pal.muted)
         .p_3()
         .child(
             v_flex()
@@ -352,6 +344,7 @@ fn camera_automation(current: LightSettings, pal: Palette) -> impl IntoElement {
                 .py_2()
                 .rounded(pal.control_radius)
                 .selected_border(current.auto_camera, pal)
+                .bg(pal.control)
                 .selected_fill(current.auto_camera)
                 .text_caption()
                 .text_color(if current.auto_camera {
@@ -360,7 +353,13 @@ fn camera_automation(current: LightSettings, pal: Palette) -> impl IntoElement {
                     pal.text_muted
                 })
                 .cursor_pointer()
-                .hover(|style| style.bg(pal.surface_hover))
+                .hover(move |style| {
+                    style.bg(if current.auto_camera {
+                        theme::accent_tint_hover()
+                    } else {
+                        pal.control_hover
+                    })
+                })
                 .child(if current.auto_camera {
                     tr!("On")
                 } else {
@@ -406,7 +405,7 @@ fn control_well(
         .rounded(pal.control_radius)
         .border_1()
         .border_color(pal.border)
-        .bg(pal.surface_hover)
+        .bg(pal.muted)
         .p_3()
         .child(
             h_flex()
@@ -445,11 +444,18 @@ fn toggle(effective_enabled: bool, pal: Palette) -> impl IntoElement {
         .py_2()
         .rounded(pal.control_radius)
         .selected_border(on, pal)
+        .bg(pal.control)
         .selected_fill(on)
         .text_caption()
         .text_color(if on { pal.text_primary } else { pal.text_muted })
         .cursor_pointer()
-        .hover(|style| style.bg(pal.surface_hover))
+        .hover(move |style| {
+            style.bg(if on {
+                theme::accent_tint_hover()
+            } else {
+                pal.control_hover
+            })
+        })
         .child(Icon::new(icon).size_3())
         .child(if on { tr!("On") } else { tr!("Off") })
         .on_click(move |_event, _window, cx| {

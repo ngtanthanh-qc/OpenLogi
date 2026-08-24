@@ -374,9 +374,15 @@ fn preset_chip(idx: usize, value: Dpi, active: bool, presets: &[Dpi], pal: Palet
         .items_center()
         .rounded(pal.control_radius)
         .selected_border(active, pal)
-        .bg(pal.surface)
+        .bg(pal.control)
         .selected_fill(active)
-        .hover(|s| s.bg(pal.surface_hover))
+        .hover(move |s| {
+            s.bg(if active {
+                theme::accent_tint_hover()
+            } else {
+                pal.control_hover
+            })
+        })
         .child(
             Button::new(("dpi-preset-apply", idx))
                 .compact()

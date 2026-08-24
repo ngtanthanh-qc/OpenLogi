@@ -103,7 +103,7 @@ fn panel_card_inner(
         .rounded(pal.card_radius)
         .border_1()
         .border_color(pal.border)
-        .bg(pal.surface)
+        .bg(pal.panel)
         .p(px(theme::CARD_PAD))
         .child(
             v_flex()
@@ -175,11 +175,7 @@ pub(super) fn battery_summary(battery: &BatteryInfo, pal: Palette) -> impl IntoE
                 }),
         )
         .child({
-            let track = div()
-                .h(px(6.))
-                .w_full()
-                .rounded_full()
-                .bg(pal.surface_hover);
+            let track = div().h(px(6.)).w_full().rounded_full().bg(pal.muted);
             // Charging with no reliable %: leave the track empty rather than
             // drawing the 1%-wide red critical sliver that percentage==0 yields.
             if battery_charging_no_reading(battery) {
