@@ -1,12 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, RenderOnce, Role, StatefulInteractiveElement as _, Styled,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Render, RenderOnce, Role, StatefulInteractiveElement as _, Styled,
     Subscription, Window, canvas, div, hsla, img, prelude::FluentBuilder as _, px, rgb, svg,
 };
-use gpui_component::{Icon, IconName, Selectable, h_flex, popover::Popover, v_flex};
+use gpui_component::{
+    Icon, IconName, h_flex,
+    input::{InputEvent, InputState},
+    v_flex,
+};
 use openlogi_core::binding::{Action, ButtonId, GestureDirection, default_binding};
 
 use super::geometry::{
@@ -14,12 +18,12 @@ use super::geometry::{
     labels_from_hotspots,
 };
 use super::hotspots::{Hotspot, MOUSE_MODEL_SIZE, MouseControlId, default_hotspots};
+use super::inspector::{BindingInspectorData, binding_inspector};
 use super::leader_lines::{Geometry as LeaderGeometry, Label, Side, paint as paint_leader_lines};
-use super::picker::{
-    GESTURE_BUTTON_ICON, action_icon_path, action_picker, gesture_overview, thumbwheel_picker,
-};
+use super::picker::{GESTURE_BUTTON_ICON, action_icon_path};
 use super::thumbwheel::ThumbwheelPreset;
 use crate::app::{glow_canvas, keyboard_glow};
+use crate::features::profile_scope::friendly_app_name;
 use crate::services::assets::{GlowGeometry, ResolvedAsset};
 use crate::state::AppState;
 use crate::ui::theme::{self, ACCENT_BLUE, Palette, Typography as _};
@@ -32,47 +36,96 @@ const LABEL_H: f32 = 56.;
 const CARD_EDGE_INSET: f32 = SIDE_GAP + (SIDE_W - LABEL_W);
 
 const HOTSPOT_DOT: f32 = 12.;
-
-/// Vertical space around the model that it can't draw into: the detail header
-/// and footer, plus the buttons-tab padding. The model scales to fit whatever
-/// viewport height remains.
-const MODEL_VERTICAL_RESERVE: f32 = 224.;
+/// Vertical space occupied by the device bar, profile context, and canvas
+/// padding. Normal operation no longer reserves a footer.
+const MODEL_VERTICAL_RESERVE: f32 = 154.;
 /// Floor for the scaled model height. Below this the evenly-slotted side labels
 /// (≈[`LABEL_H`] each) start to overlap; the window's minimum height is sized to
 /// keep the viewport above [`MODEL_VERTICAL_RESERVE`] + this.
-const MODEL_MIN_H: f32 = 448.;
+const MODEL_MIN_H: f32 = 360.;
 
 /// Max width the model (side gutter + image) may occupy, matching the
 /// `buttons_tab` content cap so a wide keyboard image never overflows the panel.
 const MODEL_CONTENT_MAX_W: f32 = 760.;
 /// Horizontal chrome the model can't draw into (the buttons-tab padding).
-const MODEL_HORIZONTAL_RESERVE: f32 = 48.;
+const MODEL_HORIZONTAL_RESERVE: f32 =
+    crate::ui::theme::DETAIL_RAIL_W + super::inspector::INSPECTOR_W + 48.;
 /// Floor for the model's available width on a narrow window.
-const MODEL_MIN_CONTENT_W: f32 = 320.;
+const MODEL_MIN_CONTENT_W: f32 = 200.;
+
+#[derive(Default)]
+struct MouseWorkspaceData {
+    device_key: Option<String>,
+    asset: Option<ResolvedAsset>,
+    active: Option<MouseControlId>,
+    bindings: BTreeMap<ButtonId, Action>,
+    gesture_maps: BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    glow: Option<(Arc<GlowGeometry>, Hsla)>,
+    thumbwheel: bool,
+    editing_app: Option<String>,
+    overridden: BTreeSet<ButtonId>,
+}
+
+impl MouseWorkspaceData {
+    fn read(cx: &App) -> Self {
+        cx.try_global::<AppState>()
+            .map(|state| Self {
+                device_key: state
+                    .current_record()
+                    .map(|record| record.config_key.clone()),
+                asset: state
+                    .current_record()
+                    .and_then(|record| record.asset.clone()),
+                active: state.active_button.map(MouseControlId::from_active_button),
+                bindings: state.button_bindings.clone(),
+                gesture_maps: state.device_gesture_maps(),
+                glow: state
+                    .current_record()
+                    .and_then(|record| keyboard_glow(state, record)),
+                thumbwheel: state
+                    .current_record()
+                    .and_then(|record| record.capabilities)
+                    .is_some_and(|capabilities| capabilities.thumbwheel),
+                editing_app: state.editing_app().map(|app| {
+                    state
+                        .recent_app_name(app)
+                        .map_or_else(|| friendly_app_name(app), str::to_string)
+                }),
+                overridden: state.editing_app_overrides(),
+            })
+            .unwrap_or_default()
+    }
+}
 
 /// Interactive mouse model with button hotspots.
 pub struct MouseModelView {
     current_device_key: Option<String>,
     hovered: Option<MouseControlId>,
-    open_binding_popover: Option<BindingPopover>,
-    /// Which gesture direction the open gesture menu has activated (so its
-    /// level-2 flyout card shows), or `None` for the plus-only state. Scratch UI
-    /// state owned here (like [`Self::hovered`]) rather than in window-keyed
-    /// state, so the popover's `on_open_change` — which runs outside paint — can
-    /// reset it without tripping gpui's render-only guard.
+    selected: Option<MouseControlId>,
+    /// The gesture direction whose action is open in the fixed inspector.
     gesture_active_dir: Option<GestureDirection>,
+    action_search: Entity<InputState>,
     _state_obs: Subscription,
 }
 
 impl MouseModelView {
     /// Create the mouse model view.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let action_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("Search actions…")));
+        cx.subscribe(&action_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let state_obs = cx.observe_global::<AppState>(|_view, cx| cx.notify());
         Self {
             current_device_key: None,
             hovered: None,
-            open_binding_popover: None,
+            selected: None,
             gesture_active_dir: None,
+            action_search,
             _state_obs: state_obs,
         }
     }
@@ -88,49 +141,40 @@ impl MouseModelView {
         self.gesture_active_dir = dir;
     }
 
-    fn set_binding_popover_open(&mut self, popover: BindingPopover, open: bool) {
-        if open {
-            self.open_binding_popover = Some(popover);
-        } else if self.open_binding_popover == Some(popover) {
-            self.open_binding_popover = None;
+    fn select(&mut self, control: MouseControlId) {
+        if self.selected != Some(control) {
+            self.selected = Some(control);
+            self.gesture_active_dir = None;
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindingPopover {
-    Label(MouseControlId),
-    Hotspot(MouseControlId),
-}
-
 impl Render for MouseModelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (device_key, asset, active, bindings, gesture_buttons, glow, thumbwheel, overridden) =
-            cx.try_global::<AppState>()
-                .map(|s| {
-                    (
-                        s.current_record().map(|r| r.config_key.clone()),
-                        s.current_record().and_then(|r| r.asset.clone()),
-                        s.active_button.map(MouseControlId::from_active_button),
-                        s.button_bindings.clone(),
-                        s.gesture_bindings.keys().copied().collect::<Vec<_>>(),
-                        s.current_record().and_then(|r| keyboard_glow(s, r)),
-                        s.current_record()
-                            .and_then(|r| r.capabilities)
-                            .is_some_and(|capabilities| capabilities.thumbwheel),
-                        // `Some` only inside a per-app profile — see
-                        // `binding_label_for_control`.
-                        s.editing_app().is_some().then(|| s.editing_app_overrides()),
-                    )
-                })
-                .unwrap_or_default();
+        let MouseWorkspaceData {
+            device_key,
+            asset,
+            active,
+            bindings,
+            gesture_maps,
+            glow,
+            thumbwheel,
+            editing_app,
+            overridden,
+        } = MouseWorkspaceData::read(cx);
 
         if self.current_device_key != device_key {
             self.current_device_key = device_key;
             self.hovered = None;
-            self.open_binding_popover = None;
+            self.selected = None;
             self.gesture_active_dir = None;
         }
+
+        let gesture_buttons: Vec<ButtonId> = gesture_maps
+            .keys()
+            .copied()
+            .filter(|button| editing_app.is_none() || !overridden.contains(button))
+            .collect();
 
         // Scale the model to fit the content area in *both* axes. A tall mouse
         // is bound by the viewport height (capped at the design height, floored
@@ -141,13 +185,16 @@ impl Render for MouseModelView {
         let viewport_h = f32::from(window.viewport_size().height);
         let viewport_w = f32::from(window.viewport_size().width);
         let target_h = (viewport_h - MODEL_VERTICAL_RESERVE).clamp(MODEL_MIN_H, MOUSE_MODEL_SIZE.1);
-        let has_labels = asset.as_ref().is_none_or(asset_has_button_labels);
+        let has_labels = asset.as_ref().is_none_or(asset_has_button_labels) && viewport_w >= 960.;
         let gutter = if has_labels { SIDE_W + SIDE_GAP } else { 0. };
         let content_w =
             (viewport_w - MODEL_HORIZONTAL_RESERVE).clamp(MODEL_MIN_CONTENT_W, MODEL_CONTENT_MAX_W);
         let max_image_w = (content_w - gutter).max(MODEL_MIN_CONTENT_W / 2.);
-        let (mouse_w, mouse_h, hotspots, labels) =
+        let (mouse_w, mouse_h, hotspots, mut labels) =
             scaled_model(asset.as_ref(), target_h, max_image_w, thumbwheel);
+        if !has_labels {
+            labels.clear();
+        }
 
         let canvas_w = gutter + mouse_w;
         let canvas_h = mouse_h;
@@ -164,13 +211,14 @@ impl Render for MouseModelView {
         let breathing_art = breathing_art(asset.as_ref(), mouse_left, mouse_w, mouse_h, pal, glow);
         let hotspots_layer = hotspots_layer(
             &hotspots_outer,
-            mouse_left,
-            mouse_w,
-            mouse_h,
+            ModelRect {
+                left: mouse_left,
+                width: mouse_w,
+                height: mouse_h,
+            },
             hovered,
             active,
-            &gesture_buttons,
-            self.open_binding_popover,
+            self.selected,
             &view,
         );
         let canvas = div()
@@ -180,13 +228,10 @@ impl Render for MouseModelView {
             .child(breathing_art)
             .child(leader_canvas)
             .children(labels_outer.iter().enumerate().map(|(idx, label)| {
-                let binding = binding_label_for_control(
-                    label.id,
-                    &bindings,
-                    &gesture_buttons,
-                    overridden.as_ref(),
-                );
-                label_popover(
+                let scope = editing_app.as_ref().map(|_| &overridden);
+                let binding =
+                    binding_label_for_control(label.id, &bindings, &gesture_buttons, scope);
+                label_control(
                     idx,
                     *label,
                     binding,
@@ -195,20 +240,49 @@ impl Render for MouseModelView {
                     mouse_w,
                     hovered,
                     active,
-                    label
-                        .id
-                        .button()
-                        .filter(|button| gesture_buttons.contains(button)),
-                    self.open_binding_popover == Some(BindingPopover::Label(label.id)),
+                    self.selected == Some(label.id),
                     &view,
                 )
             }))
             .child(hotspots_layer);
 
-        // Gesture mode is a per-button fact edited inside each button's own
-        // picker (the "Gestures" entry) — no device-level selector row.
-        v_flex().w(px(canvas_w)).gap_4().child(canvas)
+        let inspector = binding_inspector(
+            BindingInspectorData {
+                selected: self.selected,
+                bindings: &bindings,
+                gesture_maps: &gesture_maps,
+                editing_app: editing_app.as_deref(),
+                overridden: &overridden,
+            },
+            &self.action_search,
+            &view,
+            pal,
+            cx,
+        );
+        workspace_layout(canvas.into_any_element(), inspector)
     }
+}
+
+fn workspace_layout(canvas: AnyElement, inspector: AnyElement) -> AnyElement {
+    h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .items_stretch()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(canvas),
+        )
+        .child(inspector)
+        .into_any_element()
 }
 
 /// Model geometry fit inside a `max_w` × `target_h` box. With a real asset the
@@ -313,90 +387,47 @@ fn breathing_art(
         .child(device_art)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "layout inputs + hover/active/gesture state; bundling would just hide the dependency"
-)]
+#[derive(Clone, Copy)]
+struct ModelRect {
+    left: f32,
+    width: f32,
+    height: f32,
+}
+
 fn hotspots_layer(
     hotspots: &[Hotspot],
-    mouse_left: f32,
-    mouse_w: f32,
-    mouse_h: f32,
+    model: ModelRect,
     hovered: Option<MouseControlId>,
     active: Option<MouseControlId>,
-    gesture_buttons: &[ButtonId],
-    open_popover: Option<BindingPopover>,
+    selected: Option<MouseControlId>,
     view: &Entity<MouseModelView>,
 ) -> impl IntoElement {
     div()
         .absolute()
-        .left(px(mouse_left))
+        .left(px(model.left))
         .top(px(0.))
-        .w(px(mouse_w))
-        .h(px(mouse_h))
+        .w(px(model.width))
+        .h(px(model.height))
         .children(hotspots.iter().enumerate().map(|(idx, hotspot)| {
-            hotspot_popover(
+            hotspot_control(
                 idx,
                 *hotspot,
                 hovered,
                 active,
-                hotspot
-                    .id
-                    .button()
-                    .filter(|button| gesture_buttons.contains(button)),
-                open_popover == Some(BindingPopover::Hotspot(hotspot.id)),
+                selected == Some(hotspot.id),
                 view,
             )
         }))
 }
 
-/// Wrap `trigger` in a left-click [`Popover`] hosting the gesture button's
-/// custom two-level menu (see [`gesture_overview`]). `appearance(false)` because
-/// the menu draws its own card surfaces (plus + flyout); `overlay_closable`
-/// stays on so an outside click dismisses and re-clicking the trigger toggles.
-/// Closing resets the activated direction (scratch state on the view) so the
-/// next open starts on the plus.
-fn gesture_overview_popover<Tr>(
-    popover_id: impl Into<ElementId>,
-    anchor: Anchor,
-    btn: ButtonId,
-    trigger: Tr,
-    binding_popover: BindingPopover,
-    open: bool,
-    view: Entity<MouseModelView>,
-) -> impl IntoElement
-where
-    Tr: Selectable + IntoElement + 'static,
-{
-    let view_state = view.clone();
-    Popover::new(popover_id)
-        .appearance(false)
-        .mouse_button(MouseButton::Left)
-        .anchor(anchor)
-        .trigger(trigger)
-        .open(open)
-        .on_open_change(move |open, _window, cx| {
-            view_state.update(cx, |v, vcx| {
-                v.set_binding_popover_open(binding_popover, *open);
-                if !*open {
-                    v.set_gesture_selected_dir(None);
-                }
-                vcx.notify();
-            });
-        })
-        .content(move |_state, _window, cx| gesture_overview(btn, &view, cx))
-}
-
-/// Position the popover wrapper at the label's slot in the side gutter and
-/// host a Popover whose trigger is the label card itself. Same picker
-/// content as the hotspot dot — clicking either entry point lands on the
-/// same binding flow.
+/// Position a selectable control card at the label's slot in the side gutter.
+/// Selection updates the fixed inspector; labels never own editor overlays.
 #[expect(
     clippy::too_many_arguments,
     reason = "wrapper position + trigger \
 state both need this many inputs; bundling would just hide the dependency"
 )]
-fn label_popover(
+fn label_control(
     idx: usize,
     label: Label,
     binding: BindingLabel,
@@ -405,10 +436,7 @@ fn label_popover(
     mouse_w: f32,
     hovered: Option<MouseControlId>,
     active: Option<MouseControlId>,
-    // `Some` exactly when the control is a button in gesture mode — that button
-    // opens its gesture menu instead of the plain picker.
-    gesture_button: Option<ButtonId>,
-    open: bool,
+    selected: bool,
     view: &Entity<MouseModelView>,
 ) -> AnyElement {
     let x = match label.side {
@@ -416,48 +444,13 @@ fn label_popover(
         Side::Right => mouse_left + mouse_w + SIDE_GAP,
     };
     let view = view.clone();
-    let binding_popover = BindingPopover::Label(label.id);
     let trigger = LabelTrigger {
         id: ("label-trigger", idx).into(),
         label,
         binding,
         highlighted: highlighted || hovered == Some(label.id) || active == Some(label.id),
-        selected: false,
-        view: view.clone(),
-    };
-    let popover: AnyElement = if let Some(button) = gesture_button {
-        gesture_overview_popover(
-            ("label-popover", idx),
-            Anchor::TopLeft,
-            button,
-            trigger,
-            binding_popover,
-            open,
-            view.clone(),
-        )
-        .into_any_element()
-    } else {
-        let view_state = view.clone();
-        let view_content = view.clone();
-        Popover::new(("label-popover", idx))
-            // `action_picker` draws its own `menu_card` surface, matching the
-            // gesture menu — so suppress the framework popover surface.
-            .appearance(false)
-            .anchor(Anchor::TopLeft)
-            .mouse_button(MouseButton::Left)
-            .trigger(trigger)
-            .open(open)
-            .on_open_change(move |open, _window, cx| {
-                view_state.update(cx, |v, vcx| {
-                    v.set_binding_popover_open(binding_popover, *open);
-                    vcx.notify();
-                });
-            })
-            .content(move |_state, _window, cx| match label.id {
-                MouseControlId::Button(button) => action_picker(button, &view_content, cx),
-                MouseControlId::ThumbwheelRotation => thumbwheel_picker(&view, cx),
-            })
-            .into_any_element()
+        selected,
+        view,
     };
     div()
         .absolute()
@@ -465,7 +458,7 @@ fn label_popover(
         .top(px(label.y - LABEL_H / 2.))
         .w(px(LABEL_W))
         .h(px(LABEL_H))
-        .child(popover)
+        .child(trigger)
         .into_any_element()
 }
 
@@ -487,23 +480,13 @@ struct LabelTrigger {
     view: Entity<MouseModelView>,
 }
 
-impl Selectable for LabelTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
 impl RenderOnce for LabelTrigger {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let highlighted = self.highlighted || self.selected;
         let selected = self.selected;
         let btn = self.label.id;
         let view = self.view;
+        let click_view = view.clone();
         let pal = theme::palette(cx);
         let binding_color = if highlighted {
             rgb(ACCENT_BLUE).into()
@@ -524,7 +507,7 @@ impl RenderOnce for LabelTrigger {
             .role(Role::Button)
             .aria_label(tr!("Bind %{name}", name => button_name.clone()))
             .aria_description(binding_description)
-            .aria_expanded(selected)
+            .aria_selected(selected)
             .w(px(LABEL_W))
             .h(px(LABEL_H))
             .px_3()
@@ -590,9 +573,12 @@ impl RenderOnce for LabelTrigger {
                             .text_color(pal.text_muted),
                     ),
             )
-            // Popover owns the trigger gesture and updates controlled state via
-            // `on_open_change`. A second click toggle here would immediately close
-            // the menu on mouse-up, producing the one-frame flash regression.
+            .on_click(move |_event, _window, cx| {
+                click_view.update(cx, |this, cx| {
+                    this.select(btn);
+                    cx.notify();
+                });
+            })
             .on_hover(move |hovered, _window, cx| {
                 let is_hovered = *hovered;
                 view.update(cx, |this, cx| {
@@ -626,7 +612,7 @@ fn binding_label_for_control(
     {
         return BindingLabel {
             text: tr!("5 directions"),
-            is_default: false,
+            is_default: scope.is_some(),
             icon: Some(GESTURE_BUTTON_ICON),
         };
     }
@@ -677,7 +663,7 @@ fn binding_label_for_control(
     }
 }
 
-fn localized_action_label(action: &Action) -> gpui::SharedString {
+pub(super) fn localized_action_label(action: &Action) -> gpui::SharedString {
     match action {
         Action::SetDpiPreset(index) => {
             tr!("DPI Preset %{index}", index => (index + 1).to_string())
@@ -733,62 +719,21 @@ fn silhouette(w: f32, h: f32, pal: Palette) -> impl IntoElement {
         )
 }
 
-fn hotspot_popover(
+fn hotspot_control(
     idx: usize,
     hotspot: Hotspot,
     hovered: Option<MouseControlId>,
     active: Option<MouseControlId>,
-    // `Some` exactly when the control is a button in gesture mode — that button
-    // opens its gesture menu instead of the plain picker.
-    gesture_button: Option<ButtonId>,
-    open: bool,
+    selected: bool,
     view: &Entity<MouseModelView>,
 ) -> AnyElement {
     let view = view.clone();
-    let binding_popover = BindingPopover::Hotspot(hotspot.id);
     let trigger = HotspotTrigger {
         id: ("hotspot-trigger", idx).into(),
         hotspot,
         hovered: hovered == Some(hotspot.id) || active == Some(hotspot.id),
-        view: view.clone(),
-        selected: false,
-    };
-    // Open the gesture menu for any button in gesture mode — matching the
-    // side-label path — so a promoted Middle/Back/Forward opens it here too and
-    // a demoted button opens the plain picker.
-    let popover: AnyElement = if let Some(button) = gesture_button {
-        gesture_overview_popover(
-            ("hotspot-popover", idx),
-            Anchor::TopRight,
-            button,
-            trigger,
-            binding_popover,
-            open,
-            view.clone(),
-        )
-        .into_any_element()
-    } else {
-        let view_state = view.clone();
-        let view_content = view.clone();
-        Popover::new(("hotspot-popover", idx))
-            // `action_picker` draws its own `menu_card` surface, matching the
-            // gesture menu — so suppress the framework popover surface.
-            .appearance(false)
-            .anchor(Anchor::TopRight)
-            .mouse_button(MouseButton::Left)
-            .trigger(trigger)
-            .open(open)
-            .on_open_change(move |open, _window, cx| {
-                view_state.update(cx, |v, vcx| {
-                    v.set_binding_popover_open(binding_popover, *open);
-                    vcx.notify();
-                });
-            })
-            .content(move |_state, _window, cx| match hotspot.id {
-                MouseControlId::Button(button) => action_picker(button, &view_content, cx),
-                MouseControlId::ThumbwheelRotation => thumbwheel_picker(&view, cx),
-            })
-            .into_any_element()
+        view,
+        selected,
     };
     div()
         .absolute()
@@ -796,7 +741,7 @@ fn hotspot_popover(
         .top(px(hotspot.y))
         .w(px(hotspot.w))
         .h(px(hotspot.h))
-        .child(popover)
+        .child(trigger)
         .into_any_element()
 }
 
@@ -809,22 +754,12 @@ struct HotspotTrigger {
     selected: bool,
 }
 
-impl Selectable for HotspotTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
 impl RenderOnce for HotspotTrigger {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let highlighted = self.hovered || self.selected;
         let selected = self.selected;
         let view = self.view;
+        let click_view = view.clone();
         let hotspot = self.hotspot;
         let btn = hotspot.id;
 
@@ -832,7 +767,7 @@ impl RenderOnce for HotspotTrigger {
             .id(self.id)
             .role(Role::Button)
             .aria_label(tr!("Bind %{name}", name => tr!(btn.label())))
-            .aria_expanded(selected)
+            .aria_selected(selected)
             .flex()
             .items_center()
             .justify_center()
@@ -855,9 +790,12 @@ impl RenderOnce for HotspotTrigger {
                         hsla(0., 0., 0.18, 0.85)
                     }),
             )
-            // Popover owns the trigger gesture and updates controlled state via
-            // `on_open_change`. A second click toggle here would immediately close
-            // the menu on mouse-up, producing the one-frame flash regression.
+            .on_click(move |_event, _window, cx| {
+                click_view.update(cx, |this, cx| {
+                    this.select(btn);
+                    cx.notify();
+                });
+            })
             .on_hover(move |hovered, _window, cx| {
                 let is_hovered = *hovered;
                 view.update(cx, |this, cx| {
